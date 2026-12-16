@@ -1,0 +1,221 @@
+name: rust-release
+
+# Fork-only workflow (BorgorNinja/opencode-rust): builds the Rust crates that already
+# live in the official anomalyco/opencode monorepo --
+#   packages/cli-rs  -> the `opencode-native` binary (Rust TUI client, OpenTUI)
+#   packages/ai-rs   -> the `opencode-ai` Rust SDK (library; checked, not shipped as a binary)
+# -- natively on each runner, bundles the published TypeScript `opencode` server beside
+# the native binary (cli-rs is a client of that server; see packages/cli-rs/README.md),
+# and uploads one tarball per target as a workflow artifact.
+#
+# Deliberately NOT done here (upstream release-cli-rs.yml keeps these for
+# anomalyco/opencode, gated on `github.repository == 'anomalyco/opencode'`):
+# Apple notarization, Windows Azure signing, Zig/glibc-2.17 relinking, SLSA digests.
+# These artifacts are unsigned developer builds. macOS may require a right-click
+# Open / `xattr -dr com.apple.quarantine` to run them.
+#
+#   gh workflow run rust-release.yml --ref dev
+#     Build only; download the tarballs from the run's Artifacts.
+#   gh workflow run rust-release.yml --ref dev -f version=0.1.0-fork.1 -f publish=true
+#     Build and publish a GitHub prerelease tagged rust-v<version>.
+#   git tag rust-v0.1.0-fork.1 && git push origin rust-v0.1.0-fork.1
+#     Same, via push.
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/rust-release.yml
+      - RUST-PORT.md
+      - packages/cli-rs/**
+      - packages/ai-rs/**
+  push:
+    branches: [dev]
+    paths:
+      - .github/workflows/rust-release.yml
+      - RUST-PORT.md
+      - packages/cli-rs/**
+      - packages/ai-rs/**
+    tags:
+      - 'rust-v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Fork version, such as 0.1.0-fork.1 (empty = auto from run number + commit)"
+        required: false
+        type: string
+        default: ""
+      server_version:
+        description: "Published @opencode/cli server version to bundle ('latest' resolves via npm)"
+        required: false
+        type: string
+        default: "latest"
+      publish:
+        description: "Publish a GitHub prerelease (rust-v<version>) with the tarballs"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check-ai-rs:
+    name: check ai-rs (library)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: packages/ai-rs
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          key: ai-rs-fork-linux
+          workspaces: packages/ai-rs -> target
+          cache-workspace-crates: true
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features --no-fail-fast
+      - run: cargo check --locked -p opencode-ai --no-default-features --lib
+
+  build-cli-rs:
+    name: build cli-rs (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04,        target: x86_64-unknown-linux-gnu,  npm: linux-x64-baseline }
+          - { runner: ubuntu-24.04-arm,    target: aarch64-unknown-linux-gnu, npm: linux-arm64 }
+          - { runner: macos-15,            target: aarch64-apple-darwin,      npm: darwin-arm64 }
+          - { runner: macos-15-intel,      target: x86_64-apple-darwin,       npm: darwin-x64-baseline }
+          - { runner: windows-2025,        target: x86_64-pc-windows-msvc,    npm: windows-x64-baseline, exe: .exe }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: packages/cli-rs
+    env:
+      OPENCODE_NATIVE_COMMIT: ${{ github.sha }}
+      CARGO_PROFILE_DIST_STRIP: symbols
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # Bun (mono-repo root install) + `bun run cargo`, which first fetches OpenTUI's
+      # native library. Mirrors upstream check-cli-rs.yml / release-cli-rs.yml.
+      - uses: ./.github/actions/setup-bun
+      - id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SERVER: ${{ inputs.server_version }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            version="$INPUT_VERSION"
+          elif [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME#rust-v}"
+          else
+            version="0.1.0-fork.${GITHUB_RUN_NUMBER}+${GITHUB_SHA::7}"
+          fi
+          server="${INPUT_SERVER:-latest}"
+          if [ "$server" = "latest" ]; then
+            server=$(npm view "@opencode/cli-${{ matrix.npm }}@latest" version)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+          echo "OPENCODE_VERSION=$version" >> "$GITHUB_ENV"
+          echo "OPENCODE_SERVER_VERSION=$server" >> "$GITHUB_ENV"
+          echo "fork version=$version server=$server"
+      - name: Fetch published TypeScript server to bundle beside opencode-native
+        run: |
+          set -euo pipefail
+          mkdir -p server
+          npm pack "@opencode/cli-${{ matrix.npm }}@$OPENCODE_SERVER_VERSION"
+          tar -xzf opencode-cli-*.tgz -C server --strip-components=2 "package/bin/opencode${{ matrix.exe }}"
+          echo "$OPENCODE_SERVER_VERSION" > server/opencode.version
+          ls -l server
+      - run: rustup toolchain install
+      - name: Windows static CRT (no VC++ runtime beside the .exe)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: echo 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - run: bun run cargo build --locked --profile dist --bin opencode-native
+      - name: Smoke test (--version)
+        run: |
+          set -euo pipefail
+          "target/dist/opencode-native${{ matrix.exe }}" --version
+          "server/opencode${{ matrix.exe }}" --version
+      - name: Package
+        run: |
+          set -euo pipefail
+          name=opencode-native-$OPENCODE_VERSION-${{ matrix.target }}
+          mkdir -p "dist/$name" out
+          cp "target/dist/opencode-native${{ matrix.exe }}" server/* "dist/$name/"
+          cp ../../LICENSE "dist/$name/" 2>/dev/null || true
+          cp -r .opentui/*/host/licenses "dist/$name/" 2>/dev/null || true
+          tar -C dist -czf "out/$name.tar.gz" "$name"
+          ls -l "dist/$name" out
+          (cd out && sha256sum *.tar.gz > SHA256SUMS-${{ matrix.target }}.txt) || true
+      - uses: actions/upload-artifact@ea165f8d6b9988e22e31e8a503a8b4670b3b4a # v4.6.2
+        with:
+          name: opencode-native-${{ matrix.target }}
+          path: packages/cli-rs/out
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: publish GitHub prerelease
+    needs: build-cli-rs
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref_name, 'rust-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create or update the rust-v<version> prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_VERSION:-}" ]; then
+            version="$INPUT_VERSION"
+          elif [ "${GITHUB_REF_NAME#rust-v}" != "$GITHUB_REF_NAME" ]; then
+            version="${GITHUB_REF_NAME#rust-v}"
+          else
+            echo "::error::publishing requires -f version=<x.y.z-fork.N> on workflow_dispatch (or a rust-v* tag push)"
+            exit 1
+          fi
+          tag="rust-v$version"
+          ls -l artifacts
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" artifacts/*.tar.gz artifacts/SHA256SUMS-*.txt --clobber
+          else
+            gh release create "$tag" artifacts/*.tar.gz artifacts/SHA256SUMS-*.txt \
+              --target "$GITHUB_SHA" \
+              --title "opencode-native (Rust fork) $version" \
+              --notes "Unsigned fork build of anomalyco/opencode's Rust client (packages/cli-rs, binary opencode-native) with the published TypeScript server bundled beside it. Built by .github/workflows/rust-release.yml from $GITHUB_SHA. Not built by, signed by, or affiliated with the OpenCode team; see RUST-PORT.md." \
+              --prerelease
+          fi
+          gh release view "$tag" --json url,name,tagName --jq '"\(.tagName) \(.name) \(.url)"'
