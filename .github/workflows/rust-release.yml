@@ -169,7 +169,7 @@ jobs:
           tar -C dist -czf "out/$name.tar.gz" "$name"
           ls -l "dist/$name" out
           (cd out && sha256sum *.tar.gz > SHA256SUMS-${{ matrix.target }}.txt) || true
-      - uses: actions/upload-artifact@ea165f8d6b9988e22e31e8a503a8b4670b3b4a # v4.6.2
+      - uses: actions/upload-artifact@v4
         with:
           name: opencode-native-${{ matrix.target }}
           path: packages/cli-rs/out
